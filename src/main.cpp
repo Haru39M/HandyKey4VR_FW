@@ -100,6 +100,10 @@ uint8_t prevFingerState[5] = {STATE_FINGER_OPEN}; // 前回「送信した」状
 unsigned long lastFingerSendTime = 0;
 const unsigned long FINGER_SEND_INTERVAL = 40; // 40ms間隔 (秒間25回程度に制限)
 
+// ★追加: Fnキー (Mod-Tap) 制御用
+bool prevFnPressed = false;     // 前回のループでFnキーが押されていたか
+bool isFnUsedAsLayer = false;   // Fnキーを押している間に他のキーが押されたか (レイヤーキーとして消費されたか)
+
 // --- 関数プロトタイプ ---
 void scanMatrix();
 void processKeys();
@@ -147,7 +151,7 @@ void processFingerStates()
             if (f_id == FINGER_X) continue;
 
             // Finger IDを配列インデックス(0-4)にマッピング
-            // Left(0,2,4,6) -> Index(1), Middle(2), Ring(3), Pinky(4)
+                        // Left(0,2,4,6) -> Index(1), Middle(2), Ring(3), Pinky(4)
             // Right(1,3,5,7) -> Index(1), Middle(2), Ring(3), Pinky(4)
             // Thumb(0)は常にOPENと仮定（または親指用のマップがあればそこに割り当たる）
             
@@ -188,6 +192,10 @@ void processFingerStates()
         {
             state = STATE_FINGER_TOUCH; // TOUCH (TS only)
         }
+        else if (finger_ks_active[i])
+        {
+            state = STATE_FINGER_CLOSE; // CLOSE (KS only)
+        }
         // KSのみONの場合は定義がないためOPEN(0)またはTOUCH扱いとするが、
         // プロンプト定義に従い「KS, TSともに反応」のみをCLOSEとするなら、ここは0で遷移なし。
         // (通常メカニカルSWを押せばTSも反応するため、KS ONならCLOSEになることが多い)
@@ -207,12 +215,12 @@ void processFingerStates()
     {
         pFingerCharacteristic->setValue(currentFingerState, 5);
         pFingerCharacteristic->notify();
-        
-        // デバッグ出力
+
+                // デバッグ出力
         Serial.printf("BLE Notify: %d %d %d %d %d\n", 
             currentFingerState[0], currentFingerState[1], currentFingerState[2], 
             currentFingerState[3], currentFingerState[4]);
-
+        
         // 状態更新
         memcpy(prevFingerState, currentFingerState, 5);
         lastFingerSendTime = millis();
@@ -227,8 +235,8 @@ void processKeys()
     if (!bleKeyboard.isConnected())
         return;
 
-    // レイヤーキーが押されているか確認してレイヤー切り替え
-    uint8_t curr_layer = 0;
+    // --- 1. レイヤーキー(KEY_FN)の物理状態を確認 ---
+    bool currentFnPressed = false;
     for (int r = 0; r < ROWS; r++)
     {
         for (int c = 0; c < COLS; c++)
@@ -238,20 +246,51 @@ void processKeys()
                 int logical_index = physical_to_logical_map[r][c];
                 if (logical_index != -1)
                 {
-                    // レイヤー0の定義を見て、KEY_FNならレイヤーを1にする
+                    // レイヤー0の定義でKEY_FNかどうかチェック
                     if (keymap[0][logical_index] == KEY_FN)
                     {
-                        curr_layer = 1;
+                        currentFnPressed = true;
                     }
                 }
             }
         }
     }
-    //     // デバッグ用 (必要に応じて)
-    // if (curr_layer == 1)
-    //     Serial.println("Layer 1 Active");
 
-    // スキャン
+    // --- 2. レイヤー状態の更新と Mod-Tap ロジック ---
+    uint8_t curr_layer = 0;
+
+    if (currentFnPressed)
+    {
+        // Fnキーが押されている間はレイヤー1
+        curr_layer = 1;
+
+        if (!prevFnPressed)
+        {
+            // 押された瞬間 (Rising Edge)
+            isFnUsedAsLayer = false; // まだ他のキー入力に使っていない
+            // Serial.println("Fn Pressed");
+        }
+    }
+    else
+    {
+        // Fnキーが押されていない間はレイヤー0
+        curr_layer = 0;
+
+        if (prevFnPressed)
+        {
+            // 離された瞬間 (Falling Edge)
+            // Serial.println("Fn Released");
+            if (!isFnUsedAsLayer)
+            {
+                // Fnキーを押している間に他のキーを押さなかった = 単押し(Tap)
+                Serial.println("Tap Fn -> Send RETURN");
+                bleKeyboard.write(KEY_THUMB);
+            }
+        }
+    }
+    prevFnPressed = currentFnPressed; // 状態を保存
+
+    // --- 3. キースキャンと送信 ---
     for (int r = 0; r < ROWS; r++)
     {
         for (int c = 0; c < COLS; c++)
@@ -274,14 +313,21 @@ void processKeys()
                 { // タッチセンサはHID入力としては処理しない
                     continue;
                 }
+
                 // 3. 論理キーマップから、送信すべき「キー文字」を取得
                 uint8_t code = keymap[curr_layer][logical_index];
+
                 if (code == KEY_FN)
                 {
+                    // KEY_FN自体の処理は上記(Mod-Tap)で行うため、HID送信はしない
                 }
                 else
                 {
-                    //======FOR VRC=======
+                    // ★重要: Fnキーが押されている状態で、他のキーが押された
+                    if (currentFnPressed) {
+                        isFnUsedAsLayer = true; // "レイヤーキーとして使用した" とマーク
+                    }
+                                        //======FOR VRC=======
                     // 指IDの個別送信(sendFingerData)は削除し、processFingerStatesで一括送信する
                     // 指IDを取得
                     // int fingerId = physical_to_finger_map[r][c];
@@ -293,7 +339,7 @@ void processKeys()
                     //     sendFingerData(fingerId);
                     // }
                     //======FOR VRC=======
-                    
+
                     // 押された (Pressed) キーを押す (押しっぱなしにする)
                     Serial.printf("Pressed: %c (%d,%d)\n", code, r, c);
                     bleKeyboard.press(code);
